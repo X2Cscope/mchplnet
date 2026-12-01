@@ -56,6 +56,9 @@ class LNet:
         self.interface = interface
         self.device_info = None
         self.scope_setup = ScopeSetup()
+        # Serializes every request/response on the interface, so threads (GUI poller, scripts, the
+        # Flask-SocketIO handlers in async_mode="threading") never interleave frames. Under eventlet or
+        # gevent, their monkey patching turns this into a cooperative lock.
         self._lock = threading.Lock()
         # Stream frames (SYN 0x02) pushed by the device; see get_stream_frames()
         self._stream_frames = deque(maxlen=STREAM_QUEUE_MAX_FRAMES)

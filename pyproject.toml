@@ -15,9 +15,9 @@ authors = [
   {name = "Christoph Baumgartner"},
   {name = "Mark Wendler"},
 ]
+# Thread safety needs no extra package: LNet serializes every request/response with threading.Lock.
 dependencies = [
   "pyserial>=3.5,<4.0",
-  "python-socketio>=5.16.1,<6.0.0",
   "python-can>=4.6.1,<5.0.0",
 ]
 

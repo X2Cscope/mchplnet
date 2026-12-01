@@ -4,6 +4,10 @@ This test verifies that the threading lock in the _xchg_data method
 prevents race conditions when multiple threads access the interface simultaneously.
 """
 
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -227,6 +231,41 @@ class TestLNetThreading(unittest.TestCase):
         error_interface.read = Mock(return_value=bytearray(b'response'))
         result = lnet_with_error._xchg_data(bytearray(b'test'))
         self.assertIsNotNone(result)
+
+
+class TestNoSocketIODependency(unittest.TestCase):
+    """Thread safety must not depend on python-socketio (it is not a dependency of mchplnet)."""
+
+    def test_threads_serialized_without_socketio(self):
+        """Run concurrent exchanges in a subprocess where socketio and engineio cannot be imported."""
+        code = textwrap.dedent("""
+            import sys
+            for name in ("socketio", "engineio"):
+                sys.modules[name] = None  # any import of these now raises ImportError
+            import threading
+            from unittest.mock import Mock
+            from tests.test_thread_safety import MockInterface
+            from mchplnet.lnet import LNet
+
+            interface = MockInterface(delay=0.01)
+            lnet = LNet(interface, handshake=False)
+            lnet.device_info = Mock()
+            threads = [threading.Thread(target=lnet._xchg_data, args=(bytearray(b"x"),)) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            assert "socketio" not in [m for m in sys.modules if sys.modules[m] is not None]
+            assert interface.max_concurrent_access == 1, interface.max_concurrent_access
+            assert interface.write_count == interface.read_count == len(threads)
+            print("serialized without socketio")
+        """)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, cwd=repo_root, timeout=60, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("serialized without socketio", result.stdout)
 
 
 if __name__ == '__main__':
