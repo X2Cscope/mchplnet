@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mchplnet"
-version = "0.6.0"
+version = "0.6.1"
 description = "Python implementation of Microchip LNet protocol"
 readme = "README.md"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.10,<3.16"
 license = "LicenseRef-Proprietary"
 authors = [
   {name = "Yash Agarwal"},
