@@ -31,8 +31,11 @@ class LNetTcpIp(Interface):
             try:
                 self._assembler.reset()  # no stale bytes from a previous connection
                 self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self.socket.settimeout(self.timeout)
+                # connecting may need an ARP resolution first (slow on e.g. 10BASE-T1S with PLCA), so it
+                # gets its own timeout; reads use self.timeout
+                self.socket.settimeout(self.connect_timeout)
                 self.socket.connect((self.host, self.port))
+                self.socket.settimeout(self.timeout)
                 return super().start()
             except TimeoutError as e:
                 self.stop()
@@ -58,6 +61,7 @@ class LNetTcpIp(Interface):
         self.port = int(kwargs["tcp_port"]) if "tcp_port" in kwargs else 12666
         self.host = kwargs["host"] if "host" in kwargs else "localhost"
         self.timeout = kwargs["timeout"] if "timeout" in kwargs else 0.05
+        self.connect_timeout = kwargs.get("connect_timeout", 2.0)
         self.socket = None
         self._assembler = LNetFrameAssembler()
 
@@ -86,3 +90,19 @@ class LNetTcpIp(Interface):
             self._assembler.feed(chunk)
             frame = self._assembler.pop_frame()
         return frame
+
+    def _feed_buffered(self):
+        """Feed the bytes already in the socket receive buffer into the frame assembler, without blocking."""
+        if self.socket is None:
+            return
+        try:
+            self.socket.setblocking(False)
+            while True:
+                chunk = self.socket.recv(65536)
+                if not chunk:
+                    break  # closed: the next read() raises ConnectionError
+                self._assembler.feed(chunk)
+        except (BlockingIOError, InterruptedError):
+            pass
+        finally:
+            self.socket.settimeout(self.timeout)

@@ -76,6 +76,16 @@ class TestTcpReconnectOnReset(unittest.TestCase):
             lnet = LNet(LNetTcpIp(host="192.168.0.100"))
         self.assertEqual(lnet.device_info.monitor_version, 5)
 
+    def test_connect_has_its_own_timeout(self):
+        """connect() uses connect_timeout (ARP resolution may be slow); reads use timeout."""
+        sock = working_socket(DEVICE_INFO, LOAD_PARAMETER)
+        timeouts = []
+        sock.settimeout.side_effect = timeouts.append
+        sock.connect.side_effect = lambda _addr: timeouts.append("connect")
+        with patch("socket.socket", return_value=sock):
+            LNet(LNetTcpIp(host="192.168.0.100", timeout=0.05, connect_timeout=1.5))
+        self.assertEqual(timeouts[:3], [1.5, "connect", 0.05])
+
     def test_timeout_is_not_retried(self):
         """An unreachable device is reported as before (ValueError), without a second attempt."""
         sock = MagicMock()

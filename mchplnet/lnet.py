@@ -2,6 +2,7 @@
 
 import logging
 import threading
+import time
 from collections import deque
 
 from mchplnet.errors import NO_ERROR, LNetDeviceError, ServiceResult
@@ -13,10 +14,13 @@ from mchplnet.services.frame_load_parameter import FrameLoadParameter, LoadScope
 from mchplnet.services.frame_putram import FramePutRam
 from mchplnet.services.frame_reboot import FrameReboot
 from mchplnet.services.frame_save_parameter import FrameSaveParameter
+from mchplnet.services.frame_stream_control import CMD_STATUS, CMD_STOP, FrameStreamControl, StreamStatus
 from mchplnet.services.scope import ScopeSetup
 
 # Maximum number of stream frames kept until get_stream_frames() is called; older frames are discarded.
 STREAM_QUEUE_MAX_FRAMES = 10000
+# Longest wait for a response while the device keeps sending stream frames
+RESPONSE_TIMEOUT_S = 2.0
 
 # LNet v5 maximum frame size (SIZE is one byte); used if the device does not report one
 LNET_DEFAULT_MAX_FRAME_SIZE = 255
@@ -300,16 +304,90 @@ class LNet:
         """Read frames until the response to the pending request arrives.
 
         Stream frames (SYN 0x02) pushed by the device while waiting are queued for get_stream_frames().
+        While a stream runs, every read returns a frame, so the interface timeout alone would never end
+        the wait: a response that does not arrive within RESPONSE_TIMEOUT_S raises TimeoutError.
 
         Returns:
             The response frame.
+
+        Raises:
+            TimeoutError: If no response arrives in time.
         """
+        deadline = time.monotonic() + RESPONSE_TIMEOUT_S
         while True:
             frame = self.interface.read()
             if frame and frame[0] == LNET_SYN_STREAM:
                 self._queue_stream_frame(frame)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("LNet: no response within %.1f s (stream frames only)" % RESPONSE_TIMEOUT_S)
                 continue
             return frame
+
+    def poll_stream(self) -> int:
+        """Read stream frames that arrived while no request was pending.
+
+        Stream frames are otherwise read only while a request is exchanged. A host that streams calls
+        this regularly (e.g. from a reader thread) so the link is drained and samples arrive with low
+        latency. It waits at most one interface read timeout for the first frame, then reads only the
+        frames that are already complete. A response that arrives here (a late answer to a request that
+        timed out) is discarded.
+
+        Returns:
+            int: Number of stream frames queued.
+        """
+        queued = 0
+        with self._lock:
+            pending = getattr(self.interface, "pending_frames", None)
+            while True:
+                if queued and pending is not None and not pending():
+                    break
+                try:
+                    frame = self.interface.read()
+                except TimeoutError:
+                    break
+                if frame and frame[0] == LNET_SYN_STREAM:
+                    self._queue_stream_frame(frame)
+                    queued += 1
+                else:
+                    logging.debug("LNet: response without request discarded")
+                if pending is None:
+                    break
+        return queued
+
+    @property
+    def supports_streaming(self) -> bool:
+        """True if the device supports scope streaming (scope version 3, Stream Control service 0x16)."""
+        return bool(self.scope_data is not None and self.scope_data.supports_streaming)
+
+    def _stream_control(self, frame: FrameStreamControl) -> StreamStatus:
+        frame.received = self._xchg_data(frame.serialize())
+        return frame.deserialize()
+
+    def start_stream(self, channel_mask: int, prescaler: int, ring_samples: int,  # noqa: PLR0913
+                     auto_prescaler: bool = False, keep_alive: int = 0) -> StreamStatus:
+        """Start (or restart) streaming the scope channels in channel_mask (Stream Control, start).
+
+        The channels are the ones configured with save_parameter(); the offline capture must be idle.
+        Stream frames are then queued; read them with get_stream_frames() and parse them with
+        mchplnet.services.frame_stream_control.parse_stream_frame().
+
+        Raises:
+            LNetDeviceError: 0x14 invalid request, 0x15 ring too large, 0x21 not supported, 0x24 scope busy.
+        """
+        return self._stream_control(FrameStreamControl.start(channel_mask, prescaler, ring_samples,
+                                                             auto_prescaler, keep_alive))
+
+    def stop_stream(self) -> StreamStatus:
+        """Stop streaming. The device sends a final stream frame with the "stopped" flag."""
+        return self._stream_control(FrameStreamControl(CMD_STOP))
+
+    def set_stream_prescaler(self, prescaler: int) -> StreamStatus:
+        """Change the prescaler of the running stream; the change is flagged in the stream frames."""
+        return self._stream_control(FrameStreamControl.set_prescaler(prescaler))
+
+    def get_stream_status(self) -> StreamStatus:
+        """Read the stream state. Also restarts the device's keep-alive timeout."""
+        return self._stream_control(FrameStreamControl(CMD_STATUS))
 
     def _queue_stream_frame(self, frame):
         """Store a received stream frame, discarding the oldest one if the queue is full."""
