@@ -21,6 +21,8 @@ from mchplnet.services.scope import ScopeSetup
 STREAM_QUEUE_MAX_FRAMES = 10000
 # Longest wait for a response while the device keeps sending stream frames
 RESPONSE_TIMEOUT_S = 2.0
+# Frames read by one poll_stream() call at most, so other threads' requests are not held back
+POLL_MAX_FRAMES = 256
 
 # LNet v5 maximum frame size (SIZE is one byte); used if the device does not report one
 LNET_DEFAULT_MAX_FRAME_SIZE = 255
@@ -323,35 +325,32 @@ class LNet:
                 continue
             return frame
 
-    def poll_stream(self) -> int:
+    def poll_stream(self, max_frames: int = POLL_MAX_FRAMES) -> int:
         """Read stream frames that arrived while no request was pending.
 
         Stream frames are otherwise read only while a request is exchanged. A host that streams calls
         this regularly (e.g. from a reader thread) so the link is drained and samples arrive with low
-        latency. It waits at most one interface read timeout for the first frame, then reads only the
-        frames that are already complete. A response that arrives here (a late answer to a request that
-        timed out) is discarded.
+        latency. It never waits: only frames that are already complete are read (at most max_frames,
+        so requests of other threads are not held back). A response that arrives here (a late answer to
+        a request that timed out) is discarded.
+
+        Args:
+            max_frames: Maximum number of frames read in one call.
 
         Returns:
             int: Number of stream frames queued.
         """
         queued = 0
         with self._lock:
-            pending = getattr(self.interface, "pending_frames", None)
-            while True:
-                if queued and pending is not None and not pending():
+            for _ in range(max_frames):
+                if not self.interface.pending_frames():
                     break
-                try:
-                    frame = self.interface.read()
-                except TimeoutError:
-                    break
+                frame = self.interface.read()
                 if frame and frame[0] == LNET_SYN_STREAM:
                     self._queue_stream_frame(frame)
                     queued += 1
                 else:
                     logging.debug("LNet: response without request discarded")
-                if pending is None:
-                    break
         return queued
 
     @property

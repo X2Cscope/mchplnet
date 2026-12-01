@@ -232,7 +232,7 @@ class TestStreamingLink(unittest.TestCase):
         self.assertEqual(lnet.poll_stream(), 50)
         self.assertEqual(len(device.requests), requests)
         self.assertEqual(len(lnet.get_stream_frames()), 50)
-        self.assertEqual(lnet.poll_stream(), 0)  # nothing buffered: returns after the read timeout
+        self.assertEqual(lnet.poll_stream(), 0)  # nothing buffered: returns at once
 
     def test_stop_returns_status_and_final_frame(self):
         """stop_stream(): status says stopped, the final frame is queued."""
@@ -263,6 +263,27 @@ class TestStreamingLink(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 1.0)
         finally:
             lnet_module.RESPONSE_TIMEOUT_S = original
+
+    def test_poll_never_blocks(self):
+        """poll_stream() does not call read() when nothing is buffered (serial reads block for 1 s)."""
+
+        class Blocking(StreamingDevice):
+            def read(self):
+                raise AssertionError("read() called without a buffered frame")
+
+        lnet = LNet(Blocking(), handshake=False)
+        t0 = time.monotonic()
+        self.assertEqual(lnet.poll_stream(), 0)
+        self.assertLess(time.monotonic() - t0, 0.05)
+
+    def test_poll_limits_frames_per_call(self):
+        """One call reads at most max_frames, the rest is left for the next call."""
+        device = StreamingDevice()
+        lnet = LNet(device, handshake=False)
+        for i in range(10):
+            device.push(stream_frame(i, samples(i, 1)))
+        self.assertEqual(lnet.poll_stream(max_frames=4), 4)
+        self.assertEqual(lnet.poll_stream(), 6)
 
     def test_late_response_discarded_by_poll(self):
         """A response without pending request (late answer) is dropped by poll_stream()."""
