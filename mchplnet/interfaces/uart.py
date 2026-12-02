@@ -248,3 +248,9 @@ class LNetSerial(Interface):
             self._assembler.feed(chunk)
             frame = self._assembler.pop_frame()
         return frame
+
+    def _feed_buffered(self):
+        """Feed the bytes waiting in the serial driver into the frame assembler, without blocking."""
+        waiting = self.serial.in_waiting if self.serial else 0
+        if isinstance(waiting, int) and waiting > 0:
+            self._assembler.feed(self.serial.read(waiting))

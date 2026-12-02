@@ -257,3 +257,14 @@ class LNetCan(Interface):
 
         logging.debug(f"CAN read complete: {len(frame)} bytes - {frame.hex()}")
         return frame
+
+    def _feed_buffered(self):
+        """Feed CAN messages already received by python-can into the frame assembler, without blocking."""
+        if not self.bus:
+            return
+        while True:
+            msg = self.bus.recv(timeout=0)
+            if msg is None:
+                break
+            if msg.arbitration_id == self.can_id_rx:
+                self._assembler.feed(bytes(msg.data))

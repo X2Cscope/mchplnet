@@ -165,6 +165,21 @@ class Interface(ABC):
         """
         self._test_connection_callback = callback
 
+    def pending_frames(self) -> int:
+        """Return the number of complete frames that read() can return without waiting.
+
+        Interfaces with a frame assembler also move bytes that are already buffered by the OS or driver
+        into it, without blocking. Used by LNet.poll_stream() to drain stream frames.
+        """
+        assembler = getattr(self, "_assembler", None)
+        if assembler is None:
+            return 0
+        self._feed_buffered()
+        return assembler.pending_frames()
+
+    def _feed_buffered(self):
+        """Feed bytes that are already received (no waiting) into the frame assembler; optional."""
+
     @abstractmethod
     def is_open(self) -> bool:
         """Check if the interface is open and operational.
