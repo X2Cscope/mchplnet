@@ -65,6 +65,10 @@ class LNet:
         # Serializes every request/response on the interface, so threads (GUI poller, scripts, the
         # Flask-SocketIO handlers in async_mode="threading") never interleave frames. Under eventlet or
         # gevent, their monkey patching turns this into a cooperative lock.
+        # True between a successful start_stream() and stop_stream() (or an interface restart)
+        self.stream_active = False
+        # Interface restarts after a timeout or lost connection; a stream does not survive them
+        self.interface_restarts = 0
         self._lock = threading.Lock()
         # Stream frames (SYN 0x02) pushed by the device; see get_stream_frames()
         self._stream_frames = deque(maxlen=STREAM_QUEUE_MAX_FRAMES)
@@ -299,6 +303,9 @@ class LNet:
                 logging.warning("LNet: %s, restarting interface and retrying once", type(error).__name__)
                 self.interface.stop()
                 self.interface.start()
+                # a TCP device stops a running stream when the connection closes (its final frame is lost)
+                self.interface_restarts += 1
+                self.stream_active = False
                 self.interface.write(frame)
                 return self._read_response()
 
@@ -317,7 +324,15 @@ class LNet:
         """
         deadline = time.monotonic() + RESPONSE_TIMEOUT_S
         while True:
-            frame = self.interface.read()
+            try:
+                frame = self.interface.read()
+            except TimeoutError:
+                # While streaming, the response can wait behind stream frames and TCP recovery (a lost
+                # segment is repeated after the retransmission timeout, about 1 s): wait up to the deadline
+                # instead of failing after one interface read timeout.
+                if self.stream_active and time.monotonic() < deadline:
+                    continue
+                raise
             if frame and frame[0] == LNET_SYN_STREAM:
                 self._queue_stream_frame(frame)
                 if time.monotonic() > deadline:
@@ -362,23 +377,29 @@ class LNet:
         frame.received = self._xchg_data(frame.serialize())
         return frame.deserialize()
 
-    def start_stream(self, channel_mask: int, prescaler: int, ring_samples: int,  # noqa: PLR0913
+    def start_stream(self, channels, prescaler: int, ring_samples: int,  # noqa: PLR0913
                      auto_prescaler: bool = False, keep_alive: int = 0) -> StreamStatus:
-        """Start (or restart) streaming the scope channels in channel_mask (Stream Control, start).
+        """Start (or restart) streaming the given variables (Stream Control, start).
 
-        The channels are the ones configured with save_parameter(); the offline capture must be idle.
+        ``channels`` is a list of ``(address, size)``; it is independent of the scope channels, so offline
+        captures with other channels work while streaming. The offline capture must be idle at start.
         Stream frames are then queued; read them with get_stream_frames() and parse them with
         mchplnet.services.frame_stream_control.parse_stream_frame().
 
         Raises:
             LNetDeviceError: 0x14 invalid request, 0x15 ring too large, 0x21 not supported, 0x24 scope busy.
         """
-        return self._stream_control(FrameStreamControl.start(channel_mask, prescaler, ring_samples,
-                                                             auto_prescaler, keep_alive))
+        width = self.device_info.uc_width if self.device_info else 4
+        status = self._stream_control(FrameStreamControl.start(channels, prescaler, ring_samples, auto_prescaler,
+                                                               keep_alive, address_width=width))
+        self.stream_active = status.running
+        return status
 
     def stop_stream(self) -> StreamStatus:
         """Stop streaming. The device sends a final stream frame with the "stopped" flag."""
-        return self._stream_control(FrameStreamControl(CMD_STOP))
+        status = self._stream_control(FrameStreamControl(CMD_STOP))
+        self.stream_active = False
+        return status
 
     def set_stream_prescaler(self, prescaler: int) -> StreamStatus:
         """Change the prescaler of the running stream; the change is flagged in the stream frames."""

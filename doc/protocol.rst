@@ -56,8 +56,8 @@ specified in ``doc/scope_streaming.md`` of the X2Cscope firmware library.
 
     from mchplnet.services.frame_stream_control import parse_stream_frame
 
-    lnet.save_parameter()                      # channels as for an offline capture, scope state idle
-    lnet.start_stream(channel_mask=0x07, prescaler=9, ring_samples=32, auto_prescaler=True)
+    # (address, size) of every variable; independent of the scope channels (offline capture idle)
+    lnet.start_stream(channels=[(0x4400, 4), (0x4404, 2)], prescaler=9, ring_samples=32, auto_prescaler=True)
     while running:
         lnet.poll_stream()                     # read frames that arrived without a request
         for raw in lnet.get_stream_frames():

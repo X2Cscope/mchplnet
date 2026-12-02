@@ -5,6 +5,7 @@ Protocol: X2Cscope_library_make doc/scope_streaming.md, sections 6 (Stream Contr
 
 import struct
 from dataclasses import dataclass
+from typing import Sequence, Tuple
 
 from mchplnet.errors import LNetFrameError
 from mchplnet.framing import LNET_FILL_BYTE, LNET_RESERVED_VALUES, LNET_SYN_STREAM, lnet_checksum
@@ -23,7 +24,7 @@ START_FLAG_AUTO_PRESCALER = 0x01
 FLAG_LOST = 0x01
 FLAG_PRESCALER_CHANGED = 0x02
 FLAG_STOPPED = 0x04
-FLAG_CONFIG_CHANGED = 0x08
+FLAG_CONFIG_CHANGED = 0x08     # reserved: stream channels are independent of the scope
 FLAG_HOST_LOST = 0x10
 
 STREAM_FRAME_TYPE_SAMPLES = 0x01
@@ -31,6 +32,9 @@ STREAM_HEADER_SIZE = 11
 STATUS_DATA_SIZE = 16
 MAX_PRESCALER = 0xFFFF
 LNET_SIZE_NODE_BYTES = 2
+MAX_STREAM_CHANNELS = 8
+MAX_CHANNEL_SIZE = 8
+ADDRESS_WIDTHS = (1, 2, 4)
 
 
 @dataclass
@@ -38,7 +42,7 @@ class StreamStatus:
     """State reported by every successful Stream Control response (section 6.2)."""
 
     running: bool
-    channel_mask: int
+    channel_count: int
     prescaler: int
     ring_samples: int
     sample_size: int
@@ -68,27 +72,41 @@ class FrameStreamControl(LNetFrame):
         self.payload = bytes(payload)
 
     @classmethod
-    def start(cls, channel_mask: int, prescaler: int, ring_samples: int, auto_prescaler: bool = False,  # noqa: PLR0913
-              keep_alive: int = 0) -> "FrameStreamControl":
+    def start(cls, channels: Sequence[Tuple[int, int]], prescaler: int, ring_samples: int,  # noqa: PLR0913
+              auto_prescaler: bool = False, keep_alive: int = 0, address_width: int = 4) -> "FrameStreamControl":
         """Build a start request.
 
         Args:
-            channel_mask: Bit i streams scope channel i (1 to 255).
+            channels: ``(address, size)`` of every variable to stream (1 to 8, size 1 to 8 bytes). Independent
+                of the scope channels.
             prescaler: Sample every (prescaler + 1)-th X2Cscope_Update() call (0 to 65535).
             ring_samples: Size of the device's stream ring in samples (1 to 65535).
             auto_prescaler: Let the device double the prescaler when samples are lost.
             keep_alive: Stop the stream after this many update ticks without a request; 0 = off.
+            address_width: Address width of the target in bytes (device info uc_width: 1, 2 or 4).
 
         Raises:
             ValueError: If a value is out of range.
         """
-        for name, value, low, high in (("channel_mask", channel_mask, 1, 0xFF), ("prescaler", prescaler, 0, 0xFFFF),
+        if not 1 <= len(channels) <= MAX_STREAM_CHANNELS:
+            raise ValueError(f"Stream Control start: {len(channels)} channels, expected 1 to {MAX_STREAM_CHANNELS}")
+        if address_width not in ADDRESS_WIDTHS:
+            raise ValueError(f"Stream Control start: address width {address_width}, expected 1, 2 or 4")
+        channel_list = b""
+        for address, size in channels:
+            if not 1 <= size <= MAX_CHANNEL_SIZE:
+                raise ValueError(f"Stream Control start: channel size {size}, expected 1 to {MAX_CHANNEL_SIZE}")
+            if not 0 <= address < (1 << (8 * address_width)):
+                raise ValueError(f"Stream Control start: address 0x{address:X} does not fit in {address_width} bytes")
+            channel_list += address.to_bytes(address_width, "little") + bytes([size])
+        for name, value, low, high in (("prescaler", prescaler, 0, 0xFFFF),
                                        ("ring_samples", ring_samples, 1, 0xFFFF),
                                        ("keep_alive", keep_alive, 0, 0xFFFFFFFF)):
             if not low <= value <= high:
                 raise ValueError(f"Stream Control start: {name} = {value}, expected {low} to {high}")
         flags = START_FLAG_AUTO_PRESCALER if auto_prescaler else 0
-        return cls(CMD_START, struct.pack("<BHHBI", channel_mask, prescaler, ring_samples, flags, keep_alive))
+        header = struct.pack("<HHBIB", prescaler, ring_samples, flags, keep_alive, len(channels))
+        return cls(CMD_START, header + channel_list)
 
     @classmethod
     def set_prescaler(cls, prescaler: int) -> "FrameStreamControl":
@@ -104,8 +122,8 @@ class FrameStreamControl(LNetFrame):
         data = bytes(self.received[5:])
         if len(data) != STATUS_DATA_SIZE:
             raise LNetFrameError(f"Stream Control response has {len(data)} data bytes, expected {STATUS_DATA_SIZE}")
-        running, mask, prescaler, ring, size, offline, flags, keep_alive = struct.unpack("<BBHHBIBI", data)
-        return StreamStatus(bool(running), mask, prescaler, ring, size, offline, flags, keep_alive)
+        running, count, prescaler, ring, size, offline, flags, keep_alive = struct.unpack("<BBHHBIBI", data)
+        return StreamStatus(bool(running), count, prescaler, ring, size, offline, flags, keep_alive)
 
 
 @dataclass
