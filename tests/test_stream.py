@@ -21,13 +21,15 @@ from mchplnet.services.frame_stream_control import (
     FrameStreamControl,
     parse_stream_frame,
 )
+from mchplnet.services.scope import ScopeChannel, ScopeSetup
+
+SAVE_PARAMETER = 0x12
 
 RESERVED = (0x55, 0x02)
 SID = 0x16
 SAMPLE_SIZE = 3
-ADDR_BYTES = 4
-CHANNELS = [(0x1000, 2), (0x1004, 1)]   # 3-byte samples
-MAX_RING = 300           # the fake device answers 0x15 above this
+MAX_RING = 300           # the fake device answers 0x15 above this; ring 0 is this size
+START_REQUEST_SIZE = 11  # service ID, command, prescaler, ring, flags, keep-alive
 CMD_START, CMD_STOP, CMD_PRESCALER = 0x01, 0x00, 0x02
 
 
@@ -107,18 +109,16 @@ class StreamingDevice(Interface):
             return
         cmd = req[1]
         if cmd == CMD_START:
-            p, ring, flags, keep, count = struct.unpack("<HHBIB", req[2:12])
-            channel_list = req[12:]
-            if len(channel_list) != count * (ADDR_BYTES + 1):
+            if len(req) != START_REQUEST_SIZE:
                 self.push(build(0x55, bytes([SID, 0x14])))
                 return
+            p, ring, flags, keep = struct.unpack("<HHBI", req[2:11])
+            ring = ring or MAX_RING          # 0: the whole scope array
             if ring > MAX_RING:
                 self.push(build(0x55, bytes([SID, 0x15])))
                 return
-            self.channels = [(int.from_bytes(channel_list[i:i + ADDR_BYTES], "little"), channel_list[i + ADDR_BYTES])
-                             for i in range(0, len(channel_list), ADDR_BYTES + 1)]
-            self.status.update(running=1, mask=count, prescaler=p, ring=ring,
-                               size=sum(s for _, s in self.channels), flags=flags, keep=keep)
+            self.status.update(running=1, mask=2, prescaler=p, ring=ring, size=SAMPLE_SIZE,
+                               offline=ring * SAMPLE_SIZE, flags=flags, keep=keep)
         elif cmd == CMD_STOP:
             was = self.status["running"]
             self.status["running"] = 0
@@ -157,32 +157,27 @@ class TestStreamControlFrames(unittest.TestCase):
     """Request encoding and response decoding."""
 
     def test_start_request_layout(self):
-        """The start request matches spec 6.1: header, channel count, address and size per channel."""
-        frame = FrameStreamControl.start([(0x4400, 4), (0x12345678, 2)], 0x0102, 64, auto_prescaler=True,
-                                         keep_alive=100000)
+        """The start request matches spec 6.1: prescaler, ring, flags, keep-alive; no channel list."""
+        frame = FrameStreamControl.start(0x0102, 64, auto_prescaler=True, keep_alive=100000)
         data = unfill(frame.serialize())[2:]
-        self.assertEqual(data, bytes([SID, 0x01, 0x02, 0x01, 64, 0, 0x01]) + struct.pack("<I", 100000)
-                         + bytes([2, 0x00, 0x44, 0, 0, 4, 0x78, 0x56, 0x34, 0x12, 2]))
+        self.assertEqual(data, bytes([SID, 0x01, 0x02, 0x01, 64, 0, 0x01]) + struct.pack("<I", 100000))
 
-    def test_start_request_16bit_addresses(self):
-        """With address width 2 every address takes two bytes."""
-        frame = FrameStreamControl.start([(0x1234, 1)], 0, 8, address_width=2)
-        self.assertEqual(unfill(frame.serialize())[-3:], bytes([0x34, 0x12, 1]))
+    def test_start_whole_array_by_default(self):
+        """Without a ring size the device uses the whole scope array (ring samples 0)."""
+        frame = FrameStreamControl.start(0)
+        self.assertEqual(unfill(frame.serialize())[2:][4:6], bytes([0, 0]))
 
     def test_spec_example_frame(self):
-        """The start request of spec 12.1 (three 4-byte channels, checksum 0xB8)."""
-        frame = FrameStreamControl.start([(0x4400, 4), (0x4404, 4), (0x4408, 4)], 100, 8, auto_prescaler=True,
-                                         keep_alive=40000)
+        """The start request of spec 12.1 (whole array, checksum 0xB9)."""
+        frame = FrameStreamControl.start(100, 0, auto_prescaler=True, keep_alive=40000)
         raw = frame.serialize()
-        self.assertEqual((raw[1], raw[-1]), (27, 0xB8))
+        self.assertEqual((raw[1], raw[-1]), (11, 0xB9))
 
     def test_start_range_checks(self):
         """Out-of-range start values are rejected before sending."""
-        for kwargs in (dict(channels=[]), dict(channels=[(0x10, 1)] * 9), dict(channels=[(0x10, 0)]),
-                       dict(channels=[(0x10, 9)]), dict(channels=[(1 << 32, 4)]),
-                       dict(channels=[(0x10000, 2)], address_width=2), dict(address_width=3),
-                       dict(prescaler=-1), dict(ring_samples=0), dict(ring_samples=70000), dict(keep_alive=-1)):
-            args = dict(channels=[(0x10, 1)], prescaler=0, ring_samples=8, keep_alive=0)
+        for kwargs in (dict(prescaler=-1), dict(prescaler=0x10000), dict(ring_samples=-1),
+                       dict(ring_samples=70000), dict(keep_alive=-1)):
+            args = dict(prescaler=0, ring_samples=8, keep_alive=0)
             args.update(kwargs)
             with self.subTest(kwargs), self.assertRaises(ValueError):
                 FrameStreamControl.start(**args)
@@ -191,17 +186,32 @@ class TestStreamControlFrames(unittest.TestCase):
         """All status fields are decoded."""
         device = StreamingDevice()
         lnet = LNet(device, handshake=False)
-        status = lnet.start_stream(CHANNELS, 9, 32, auto_prescaler=True, keep_alive=4000)
+        status = lnet.start_stream(9, 32, auto_prescaler=True, keep_alive=4000)
         self.assertTrue(status.running)
         self.assertEqual((status.channel_count, status.prescaler, status.ring_samples, status.sample_size,
-                          status.offline_size, status.keep_alive), (2, 9, 32, SAMPLE_SIZE, 1000, 4000))
+                          status.ring_bytes, status.keep_alive), (2, 9, 32, SAMPLE_SIZE, 32 * SAMPLE_SIZE, 4000))
         self.assertTrue(status.auto_prescaler)
+
+    def test_start_with_scope_setup(self):
+        """With scope_setup: stop a running stream, save the channels with scope state 0, then start."""
+        device = StreamingDevice()
+        lnet = LNet(device, handshake=False)
+        lnet.start_stream(0)
+        setup = ScopeSetup()
+        setup.add_channel(ScopeChannel(name="a", source_location=0x1000, data_type_size=2))
+        setup.set_scope_state(2)
+        device.requests.clear()
+        lnet.start_stream(4, scope_setup=setup)
+        services = [(r[0], r[1]) for r in device.requests]
+        self.assertEqual(services, [(SID, CMD_STOP), (SAVE_PARAMETER, 0x01), (SID, CMD_START)])
+        self.assertEqual(device.requests[1][3], 0, "scope state of the saved channels is idle")
+        self.assertEqual(setup.scope_state, 2, "the caller's setup is not changed")
 
     def test_device_error(self):
         """A device error is raised with its error ID."""
         lnet = LNet(StreamingDevice(), handshake=False)
         with self.assertRaises(LNetDeviceError) as cm:
-            lnet.start_stream(CHANNELS, 0, 400)
+            lnet.start_stream(0, 400)
         self.assertEqual(cm.exception.error_id, 0x15)
 
 
@@ -240,7 +250,7 @@ class TestStreamingLink(unittest.TestCase):
         """Stream frames sent before a response are queued in order; the response is returned."""
         device = StreamingDevice()
         lnet = LNet(device, handshake=False)
-        lnet.start_stream(CHANNELS, 0, 8)
+        lnet.start_stream(0, 8)
         device.before_response = [stream_frame(i * 4, samples(i * 4, 4)) for i in range(5)]
         lnet.get_stream_status()
         frames = [parse_stream_frame(r) for r in lnet.get_stream_frames()]
@@ -250,7 +260,7 @@ class TestStreamingLink(unittest.TestCase):
         """poll_stream() reads frames pushed while idle, without sending anything."""
         device = StreamingDevice()
         lnet = LNet(device, handshake=False)
-        lnet.start_stream(CHANNELS, 0, 8)
+        lnet.start_stream(0, 8)
         requests = len(device.requests)
         for i in range(50):
             device.push(stream_frame(i, samples(i, 1)))
@@ -263,7 +273,7 @@ class TestStreamingLink(unittest.TestCase):
         """stop_stream(): status says stopped, the final frame is queued."""
         device = StreamingDevice()
         lnet = LNet(device, handshake=False)
-        lnet.start_stream(CHANNELS, 0, 8)
+        lnet.start_stream(0, 8)
         status = lnet.stop_stream()
         self.assertFalse(status.running)
         frames = [parse_stream_frame(r) for r in lnet.get_stream_frames()]
@@ -324,7 +334,7 @@ class TestStreamingLink(unittest.TestCase):
 
         device = Slow()
         lnet = LNet(device, handshake=False)
-        lnet.start_stream(CHANNELS, 0, 8)
+        lnet.start_stream(0, 8)
         device.delay_reads = 5                 # five interface timeouts before the response is read
         self.assertTrue(lnet.get_stream_status().running)
         self.assertEqual(lnet.interface_restarts, 0)
@@ -347,7 +357,7 @@ class TestStreamingLink(unittest.TestCase):
         """A reader thread polling and a thread sending requests never mix up frames."""
         device = StreamingDevice()
         lnet = LNet(device, handshake=False)
-        lnet.start_stream(CHANNELS, 0, 8)
+        lnet.start_stream(0, 8)
         stop = threading.Event()
         received = deque()
         errors = []

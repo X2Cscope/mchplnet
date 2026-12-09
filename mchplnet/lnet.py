@@ -1,9 +1,11 @@
 """LNet protocol handler for microcontroller communication."""
 
+import copy
 import logging
 import threading
 import time
 from collections import deque
+from typing import Optional
 
 from mchplnet.errors import NO_ERROR, LNetDeviceError, ServiceResult
 from mchplnet.framing import LNET_SYN_STREAM
@@ -14,8 +16,16 @@ from mchplnet.services.frame_load_parameter import FrameLoadParameter, LoadScope
 from mchplnet.services.frame_putram import FramePutRam
 from mchplnet.services.frame_reboot import FrameReboot
 from mchplnet.services.frame_save_parameter import FrameSaveParameter
-from mchplnet.services.frame_stream_control import CMD_STATUS, CMD_STOP, FrameStreamControl, StreamStatus
+from mchplnet.services.frame_stream_control import (
+    CMD_STATUS,
+    CMD_STOP,
+    RING_WHOLE_ARRAY,
+    FrameStreamControl,
+    StreamStatus,
+)
 from mchplnet.services.scope import ScopeSetup
+
+SCOPE_STATE_IDLE = 0
 
 # Maximum number of stream frames kept until get_stream_frames() is called; older frames are discarded.
 STREAM_QUEUE_MAX_FRAMES = 10000
@@ -135,11 +145,9 @@ class LNet:
 
         Raises:
             RuntimeError: If device information is not retrieved before saving parameters.
+            LNetDeviceError: 0x24 Scope busy while a stream runs (stop it first).
         """
-        frame_save_param = FrameSaveParameter()
-        frame_save_param.set_scope_setup(self.scope_setup)
-        frame_save_param.received = self._xchg_data(frame_save_param.serialize())
-        return frame_save_param.deserialize()
+        return self.save_scope_setup(self.scope_setup)
 
     def load_parameters(self) -> LoadScopeData:
         """Load and return the scope parameters from the microcontroller.
@@ -377,23 +385,52 @@ class LNet:
         frame.received = self._xchg_data(frame.serialize())
         return frame.deserialize()
 
-    def start_stream(self, channels, prescaler: int, ring_samples: int,  # noqa: PLR0913
-                     auto_prescaler: bool = False, keep_alive: int = 0) -> StreamStatus:
-        """Start (or restart) streaming the given variables (Stream Control, start).
+    def start_stream(self, prescaler: int, ring_samples: int = RING_WHOLE_ARRAY,  # noqa: PLR0913
+                     auto_prescaler: bool = False, keep_alive: int = 0,
+                     scope_setup: Optional[ScopeSetup] = None) -> StreamStatus:
+        """Start (or restart) streaming the scope channels (Stream Control, start).
 
-        ``channels`` is a list of ``(address, size)``; it is independent of the scope channels, so offline
-        captures with other channels work while streaming. The offline capture must be idle at start.
-        Stream frames are then queued; read them with get_stream_frames() and parse them with
-        mchplnet.services.frame_stream_control.parse_stream_frame().
+        The device streams the scope channels of the last Save Parameter; capture and stream are
+        exclusive. With ``scope_setup``, a running stream is stopped first and these channels are saved
+        with scope state 0 (idle) before the start. While streaming, Save Parameter is refused with
+        0x24 Scope busy; stop the stream to capture. Stream frames are queued; read them with
+        get_stream_frames() and parse them with mchplnet.services.frame_stream_control.parse_stream_frame().
+
+        Args:
+            prescaler: Sample every (prescaler + 1)-th X2Cscope_Update() call.
+            ring_samples: Ring size in samples; 0 (default) = the whole scope array.
+            auto_prescaler: Let the device double the prescaler when samples are lost.
+            keep_alive: Device stops after this many update ticks without a request; 0 = off.
+            scope_setup: The channels to stream (saved before the start); None = the channels already saved.
 
         Raises:
-            LNetDeviceError: 0x14 invalid request, 0x15 ring too large, 0x21 not supported, 0x24 scope busy.
+            LNetDeviceError: 0x14 no scope channel, 0x15 ring too large, 0x21 not supported, 0x24 scope busy.
         """
-        width = self.device_info.uc_width if self.device_info else 4
-        status = self._stream_control(FrameStreamControl.start(channels, prescaler, ring_samples, auto_prescaler,
-                                                               keep_alive, address_width=width))
+        if scope_setup is not None:
+            if self.stream_active:
+                self.stop_stream()
+            self.save_scope_setup(scope_setup, scope_state=SCOPE_STATE_IDLE)
+        status = self._stream_control(FrameStreamControl.start(prescaler, ring_samples, auto_prescaler, keep_alive))
         self.stream_active = status.running
         return status
+
+    def save_scope_setup(self, scope_setup: ScopeSetup, scope_state: Optional[int] = None):
+        """Save a scope configuration (Save Parameter) without changing :attr:`scope_setup`.
+
+        Args:
+            scope_setup: The channels, trigger and sample time factor.
+            scope_state: Overrides the scope state of ``scope_setup`` for this request (e.g. 0 = idle).
+
+        Returns:
+            The response of the device.
+        """
+        frame_save_param = FrameSaveParameter()
+        if scope_state is not None and scope_state != scope_setup.scope_state:
+            scope_setup = copy.copy(scope_setup)
+            scope_setup.scope_state = scope_state
+        frame_save_param.set_scope_setup(scope_setup)
+        frame_save_param.received = self._xchg_data(frame_save_param.serialize())
+        return frame_save_param.deserialize()
 
     def stop_stream(self) -> StreamStatus:
         """Stop streaming. The device sends a final stream frame with the "stopped" flag."""
