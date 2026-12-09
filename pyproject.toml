@@ -24,17 +24,16 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pre-commit==4.3.0",
-  "pylint==3.1.0",
-  "pytest==8.1.1",
-  "pytest-mock==3.14.0",
+  "pylint==4.0.9",
+  "pytest==9.0.3",
+  "pytest-mock==3.17.0",
   "ruff==0.4.4",
 ]
 docs = [
-  "astroid<4.0.0",
   "furo==2024.1.29",
   "myst-parser==2.0.0",
-  "sphinx==7.2.6",
-  "sphinx-autoapi==3.0.0",
+  "sphinx==7.4.7",
+  "sphinx-autoapi==3.9.0",
   "sphinx-rtd-theme==2.0.0",
 ]
 build = [
