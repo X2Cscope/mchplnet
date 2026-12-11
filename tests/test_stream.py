@@ -16,10 +16,17 @@ from mchplnet.framing import LNetFrameAssembler, lnet_checksum
 from mchplnet.interfaces.abstract_interface import Interface
 from mchplnet.lnet import LNet
 from mchplnet.services.frame_stream_control import (
+    FLAG_CONFIG_CHANGED,
+    FLAG_HOST_LOST,
     FLAG_LOST,
     FLAG_STOPPED,
+    STOP_REASON_CONFIG,
+    STOP_REASON_HOST,
+    STOP_REASON_HOST_LOST,
+    TIMESTAMP_WRAP,
     FrameStreamControl,
     parse_stream_frame,
+    unwrap_timestamp,
 )
 from mchplnet.services.scope import ScopeChannel, ScopeSetup
 
@@ -231,6 +238,22 @@ class TestStreamFrameParsing(unittest.TestCase):
         f = parse_stream_frame(stream_frame(5, [], flags=FLAG_STOPPED))
         self.assertTrue(f.stopped)
         self.assertEqual((f.sample_count, f.data), (0, b""))
+
+    def test_stop_reason(self):
+        """The final frame's flags give the stop reason; other frames have none."""
+        self.assertIsNone(parse_stream_frame(stream_frame(5, samples(0, 1))).stop_reason)
+        for flags, reason in ((0, STOP_REASON_HOST), (FLAG_CONFIG_CHANGED, STOP_REASON_CONFIG),
+                              (FLAG_HOST_LOST, STOP_REASON_HOST_LOST)):
+            with self.subTest(reason):
+                f = parse_stream_frame(stream_frame(5, [], flags=FLAG_STOPPED | flags))
+                self.assertEqual(f.stop_reason, reason)
+
+    def test_unwrap_timestamp(self):
+        """The 32-bit timestamp keeps counting past the wrap, also over several wraps; no wrap on a step back."""
+        self.assertEqual(unwrap_timestamp(7), 7)
+        self.assertEqual(unwrap_timestamp(5, 10), 5)
+        self.assertEqual(unwrap_timestamp(1, TIMESTAMP_WRAP - 2), TIMESTAMP_WRAP + 1)
+        self.assertEqual(unwrap_timestamp(3, 2 * TIMESTAMP_WRAP + 1), 2 * TIMESTAMP_WRAP + 3)
 
     def test_malformed(self):
         """Bad checksum, wrong SYN and inconsistent counts raise LNetFrameError."""
