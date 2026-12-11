@@ -5,6 +5,7 @@ Protocol: X2Cscope_library_make doc/scope_streaming.md, sections 6 (Stream Contr
 
 import struct
 from dataclasses import dataclass
+from typing import Optional
 
 from mchplnet.errors import LNetFrameError
 from mchplnet.framing import LNET_FILL_BYTE, LNET_RESERVED_VALUES, LNET_SYN_STREAM, lnet_checksum
@@ -33,6 +34,12 @@ MAX_PRESCALER = 0xFFFF
 LNET_SIZE_NODE_BYTES = 2
 MAX_STREAM_CHANNELS = 8
 RING_WHOLE_ARRAY = 0           # start: ring samples 0 = the whole scope array
+TIMESTAMP_WRAP = 1 << 32       # the stream frame timestamp is a 32-bit update tick
+
+# Why a stream ended, from the flags of its final frame
+STOP_REASON_HOST = "stopped by the host"
+STOP_REASON_CONFIG = "scope channels changed"
+STOP_REASON_HOST_LOST = "keep-alive timeout or connection lost"
 
 
 @dataclass
@@ -135,9 +142,39 @@ class StreamFrame:
         return bool(self.flags & FLAG_STOPPED)
 
     @property
+    def stop_reason(self) -> Optional[str]:
+        """Why the stream ended (``STOP_REASON_*``) for the final frame, None for other frames."""
+        if not self.stopped:
+            return None
+        if self.flags & FLAG_HOST_LOST:
+            return STOP_REASON_HOST_LOST
+        if self.flags & FLAG_CONFIG_CHANGED:
+            return STOP_REASON_CONFIG
+        return STOP_REASON_HOST
+
+    @property
     def sample_size(self) -> int:
         """Bytes per sample (0 for a frame without samples)."""
         return len(self.data) // self.sample_count if self.sample_count else 0
+
+
+def unwrap_timestamp(timestamp: int, last: Optional[int] = None) -> int:
+    """Return a 32-bit stream timestamp as a tick that keeps counting past 2**32.
+
+    Args:
+        timestamp: The wrapping 32-bit timestamp of a stream frame.
+        last: The previous unwrapped tick of the stream, or None for the first frame.
+
+    Returns:
+        The unwrapped tick: in the wrap period of ``last``, or in the next one if that would be more
+        than 2**31 ticks before ``last``.
+    """
+    if last is None:
+        return timestamp
+    tick = last - (last % TIMESTAMP_WRAP) + timestamp
+    if tick < last - TIMESTAMP_WRAP // 2:
+        tick += TIMESTAMP_WRAP
+    return tick
 
 
 def parse_stream_frame(raw: bytes) -> StreamFrame:
